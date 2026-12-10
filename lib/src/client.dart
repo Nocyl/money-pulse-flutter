@@ -131,7 +131,8 @@ class MoneyPulse {
           decoded = null;
         }
       } else {
-        decoded = <String, dynamic>{};
+        // Corps vide = pas de JSON : un succès vide est refusé plus bas.
+        decoded = null;
       }
       final data = decoded is Map<String, dynamic> ? decoded : null;
       final status = response.statusCode;
@@ -206,7 +207,14 @@ String generateIdempotencyKey() {
   return '${h.substring(0, 8)}-${h.substring(8, 12)}-${h.substring(12, 16)}-${h.substring(16, 20)}-${h.substring(20)}';
 }
 
-String _seg(String id) => Uri.encodeComponent(id);
+/// Encode un identifiant placé dans une adresse. Vide, « . » et « .. » sont
+/// refusés : l'adresse les retire et l'appel viserait une autre route.
+String _seg(String id) {
+  if (id.isEmpty || id == '.' || id == '..') {
+    throw MoneyPulseException('Invalid identifier', code: 'validation_error');
+  }
+  return Uri.encodeComponent(id);
+}
 
 /// Manages payment operations.
 class PaymentResource {
@@ -418,7 +426,7 @@ class BillingPlansResource {
   }
 
   Future<void> deactivate(String id) async {
-    await _client.request('DELETE', '/billing/plans/${Uri.encodeComponent(id)}');
+    await _client.request('DELETE', '/billing/plans/${_seg(id)}');
   }
 }
 
@@ -467,7 +475,7 @@ class BillingSubscriptionsResource {
     bool atPeriodEnd = true,
     String? reason,
   }) async {
-    final data = await _client.request('POST', '/billing/subscriptions/${Uri.encodeComponent(id)}/cancel', body: {
+    final data = await _client.request('POST', '/billing/subscriptions/${_seg(id)}/cancel', body: {
       'atPeriodEnd': atPeriodEnd,
       if (reason != null) 'reason': reason,
     });

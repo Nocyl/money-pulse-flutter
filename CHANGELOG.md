@@ -11,6 +11,8 @@ Version alignée sur les autres SDK Money-Pulse. La 2.1.0 n'a jamais été publi
 - Identifiants encodés dans les adresses ; la clé n'apparaît plus dans `toString()` ni dans les erreurs réseau.
 
 ### Corrigé
+- Un identifiant vide, `.` ou `..` est refusé (`validation_error`) sans appel : l'adresse retirait ces segments et l'appel visait une autre route.
+- Un succès au corps vide lève `invalid_response` au lieu de renvoyer un objet vide.
 - **Identifiant vide** : `PaymentTransaction.id` lisait `id`, l'API renvoie `transactionId` → `getStatus(payment.id)` était impossible. (Idem `checkoutUrl`.)
 - **Idempotence promise mais absente** : la documentation annonçait une clé générée automatiquement, le code n'en envoyait aucune. Paiements et virements reçoivent maintenant une clé (générateur cryptographique), réutilisée à chaque nouvelle tentative.
 - `Customer` envoyait `first_name` / `last_name`, ignorés par l'API : envoyés en `firstName` / `lastName`.

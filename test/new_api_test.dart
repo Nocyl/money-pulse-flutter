@@ -149,4 +149,19 @@ void main() {
     expect(() => MoneyPulseWebhooks.constructEvent(body, 'bad', 'whsec'),
         throwsA(isA<MoneyPulseException>().having((e) => e.code, 'code', 'invalid_signature')));
   });
+
+  test('identifiant vide, « . » ou « .. » refusé sans appel', () async {
+    final mp = client([]);
+    for (final bad in ['.', '..', '']) {
+      await expectLater(mp.payouts.retrieve(bad),
+          throwsA(isA<MoneyPulseException>().having((e) => e.code, 'code', 'validation_error')));
+    }
+    expect(calls, isEmpty);
+  });
+
+  test('succès au corps vide refusé (invalid_response)', () async {
+    final mp = client([http.Response('', 200)]);
+    await expectLater(mp.payouts.retrieve('po_1'),
+        throwsA(isA<MoneyPulseException>().having((e) => e.code, 'code', 'invalid_response')));
+  });
 }
