@@ -1,41 +1,78 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
+
 import 'package:http/http.dart' as http;
+
 import 'exceptions.dart';
 import 'models.dart';
+import 'version.dart';
 
-/// Main Money-Pulse SDK client for Flutter/Dart.
+/// Client Money-Pulse — SERVEUR UNIQUEMENT.
+///
+/// Il s'authentifie avec votre clé SECRÈTE (`mp_live_sk_…` / `mp_test_sk_…`).
+/// Ne l'embarquez JAMAIS dans une application mobile ou web : n'importe qui
+/// peut l'extraire du paquet installé. Dans l'application, ouvrez une session
+/// créée par votre serveur avec [MoneyPulseCheckout.sessionUri].
 ///
 /// ```dart
-/// final mp = MoneyPulse(apiKey: 'mp_live_votre_cle_api');
-///
-/// final payment = await mp.payments.create(
-///   amount: 5000,
-///   currency: 'XOF',
-///   country: 'CI',
-///   customer: Customer(email: 'user@example.com'),
-///   returnUrl: 'https://myapp.com/callback',
+/// // Sur votre serveur Dart :
+/// final mp = MoneyPulse(apiKey: Platform.environment['MONEYPULSE_SECRET_KEY']!);
+/// final session = await mp.checkoutSessions.create(
+///   amount: 5000, currency: 'XOF', reference: 'CMD-1234',
+///   returnUrl: 'https://votre-site.com/merci',
 /// );
-///
-/// final status = await mp.payments.getStatus(payment.id);
+/// // renvoyer session.id (cs_…) à l'application
 /// ```
 class MoneyPulse {
   final String apiKey;
   final String baseUrl;
+  final Duration timeout;
+
+  /// Nouvelles tentatives sur erreur réseau ou 5xx : lectures, et écritures
+  /// portant une clé d'idempotence (paiements, virements) seulement.
+  final int maxRetries;
+  final Duration retryDelay;
   final http.Client _httpClient;
 
   late final PaymentResource payments;
   late final PayoutResource payouts;
   late final BillingResource billing;
+  late final CheckoutSessionResource checkoutSessions;
+  late final RefundResource refunds;
 
   MoneyPulse({
     required this.apiKey,
     this.baseUrl = 'https://api.money-pulse.org/api/v1',
     http.Client? httpClient,
+    this.timeout = const Duration(seconds: 30),
+    this.maxRetries = 2,
+    this.retryDelay = const Duration(seconds: 1),
   }) : _httpClient = httpClient ?? http.Client() {
+    if (apiKey.isEmpty) {
+      throw MoneyPulseAuthException('apiKey is required');
+    }
+    if (RegExp(r'^mp_(live|test)_pk_').hasMatch(apiKey)) {
+      throw MoneyPulseAuthException(
+        'This client needs your SECRET key (mp_live_sk_… / mp_test_sk_…), on a server. '
+        'The public key is only for the hosted checkout page.',
+        code: 'secret_key_required',
+      );
+    }
+    final u = Uri.tryParse(baseUrl);
+    final local = u != null && const ['localhost', '127.0.0.1', '::1'].contains(u.host);
+    if (u == null || !(u.scheme == 'https' || (u.scheme == 'http' && local))) {
+      throw MoneyPulseException('baseUrl must use https (http only for localhost)', code: 'invalid_base_url');
+    }
     payments = PaymentResource(this);
     payouts = PayoutResource(this);
     billing = BillingResource(this);
+    checkoutSessions = CheckoutSessionResource(this);
+    refunds = RefundResource(this);
   }
+
+  @override
+  String toString() => 'MoneyPulse(baseUrl: $baseUrl)'; // jamais la clé
 
   /// Sends an authenticated request to the Money-Pulse API.
   ///
@@ -49,55 +86,134 @@ class MoneyPulse {
     Map<String, String>? queryParams,
     String? idempotencyKey,
   }) async {
-    final uri = Uri.parse('$baseUrl$path').replace(queryParameters: queryParams);
+    final verb = method.toUpperCase();
+    if (!const ['GET', 'POST', 'PUT', 'DELETE'].contains(verb)) {
+      throw MoneyPulseException('Unsupported HTTP method: $method');
+    }
+    final base = Uri.parse('$baseUrl$path');
+    final uri = (queryParams == null || queryParams.isEmpty) ? base : base.replace(queryParameters: queryParams);
     final headers = {
       'X-Api-Key': apiKey,
       'Content-Type': 'application/json',
       'Accept': 'application/json',
-      'X-SDK': 'flutter/2.1.0',
+      'X-SDK': 'moneypulse-dart/$moneyPulseSdkVersion',
       if (idempotencyKey != null) 'Idempotency-Key': idempotencyKey,
     };
+    final attempts = 1 + ((verb == 'GET' || idempotencyKey != null) ? max(0, maxRetries) : 0);
 
-    late http.Response response;
+    MoneyPulseException? last;
+    for (var attempt = 0; attempt < attempts; attempt++) {
+      if (attempt > 0 && retryDelay > Duration.zero) {
+        await Future<void>.delayed(retryDelay * pow(2, attempt - 1).toInt());
+      }
+      http.Response response;
+      try {
+        final req = http.Request(verb, uri)
+          ..headers.addAll(headers)
+          // Jamais de redirection : la clé partirait vers l'hôte de destination.
+          ..followRedirects = false;
+        if (body != null && verb != 'GET') req.body = jsonEncode(body);
+        response = await http.Response.fromStream(await _httpClient.send(req).timeout(timeout));
+      } on TimeoutException {
+        last = MoneyPulseException('Request timed out', code: 'network_error');
+        continue;
+      } catch (_) {
+        // Message générique : l'erreur d'origine peut contenir l'adresse ou des en-têtes.
+        last = MoneyPulseException('Network error while calling Money-Pulse', code: 'network_error');
+        continue;
+      }
 
-    switch (method.toUpperCase()) {
-      case 'GET':
-        response = await _httpClient.get(uri, headers: headers);
-        break;
-      case 'POST':
-        response = await _httpClient.post(uri, headers: headers, body: jsonEncode(body));
-        break;
-      case 'PUT':
-        response = await _httpClient.put(uri, headers: headers, body: jsonEncode(body));
-        break;
-      case 'DELETE':
-        response = await _httpClient.delete(uri, headers: headers);
-        break;
-      default:
-        throw MoneyPulseException('Unsupported HTTP method: $method');
+      Object? decoded;
+      if (response.body.isNotEmpty) {
+        try {
+          decoded = jsonDecode(response.body);
+        } on FormatException {
+          decoded = null;
+        }
+      } else {
+        // Corps vide = pas de JSON : un succès vide est refusé plus bas.
+        decoded = null;
+      }
+      final data = decoded is Map<String, dynamic> ? decoded : null;
+      final status = response.statusCode;
+
+      if (status >= 500) {
+        last = MoneyPulseException(_message(data) ?? 'HTTP $status',
+            statusCode: status,
+            details: data,
+            code: _code(data) ?? (data == null ? 'invalid_response' : 'server_error'));
+        continue;
+      }
+      if (status >= 300 && status < 400) {
+        throw MoneyPulseException('Unexpected redirect (HTTP $status)',
+            statusCode: status, code: 'unexpected_redirect');
+      }
+      if (status == 401) {
+        throw MoneyPulseAuthException(_message(data) ?? 'Unauthorized', code: _code(data), details: data);
+      }
+      if (status == 404) {
+        throw MoneyPulseNotFoundException(_message(data) ?? 'Not found', code: _code(data), details: data);
+      }
+      if (status >= 400) {
+        throw MoneyPulseException(_message(data) ?? 'Request failed',
+            statusCode: status, details: data, code: _code(data) ?? 'unknown');
+      }
+      if (data == null) {
+        throw MoneyPulseException('Invalid JSON response from Money-Pulse',
+            statusCode: status, code: 'invalid_response');
+      }
+      return data;
     }
-
-    final data = jsonDecode(response.body) as Map<String, dynamic>;
-
-    if (response.statusCode == 401) {
-      throw MoneyPulseAuthException(data['error'] ?? 'Unauthorized');
-    }
-    if (response.statusCode == 404) {
-      throw MoneyPulseNotFoundException(data['error'] ?? 'Not found');
-    }
-    if (response.statusCode >= 400) {
-      throw MoneyPulseException(
-        data['error'] ?? 'Request failed',
-        statusCode: response.statusCode,
-        details: data,
-      );
-    }
-
-    return data;
+    throw last ?? MoneyPulseException('Request failed', code: 'network_error');
   }
 
   /// Closes the HTTP client.
   void close() => _httpClient.close();
+}
+
+/// Nom utilisé dans d'anciennes documentations.
+typedef MoneyPulseClient = MoneyPulse;
+
+String? _message(Map<String, dynamic>? data) {
+  if (data == null) return null;
+  final err = data['error'];
+  if (err is String) return err;
+  if (err is Map && err['message'] is String) return err['message'] as String;
+  final msg = data['message'];
+  return msg is String ? msg : null;
+}
+
+String? _code(Map<String, dynamic>? data) {
+  if (data == null) return null;
+  if (data['errorCode'] is String) return data['errorCode'] as String;
+  final err = data['error'];
+  if (err is Map && err['code'] is String) return err['code'] as String;
+  return data['code'] is String ? data['code'] as String : null;
+}
+
+Map<String, dynamic> _dataOf(Map<String, dynamic> response) {
+  final d = response['data'];
+  return d is Map<String, dynamic> ? d : <String, dynamic>{};
+}
+
+final Random _random = Random.secure();
+
+/// UUID v4 aléatoire (générateur cryptographique), utilisé comme clé d'idempotence.
+String generateIdempotencyKey() {
+  final b = List<int>.generate(16, (_) => _random.nextInt(256));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  final h = b.map((x) => x.toRadixString(16).padLeft(2, '0')).join();
+  return '${h.substring(0, 8)}-${h.substring(8, 12)}-${h.substring(12, 16)}-${h.substring(16, 20)}-${h.substring(20)}';
+}
+
+/// Encode un identifiant placé dans une adresse. Vide, « . » et « .. » sont
+/// refusés : l'adresse les retire et l'appel viserait une autre route.
+String _seg(String id) {
+  if (id.isEmpty || id == '.' || id == '..') {
+    throw MoneyPulseException('Invalid identifier', code: 'validation_error');
+  }
+  return Uri.encodeComponent(id);
 }
 
 /// Manages payment operations.
@@ -107,14 +223,18 @@ class PaymentResource {
 
   /// Initializes a new payment. Une clé d'idempotence est générée
   /// automatiquement si [idempotencyKey] n'est pas fourni.
+  ///
+  /// [country] est facultatif si `customer.phone` est un numéro E.164 valide.
   Future<PaymentTransaction> create({
     required double amount,
     required String currency,
-    required String country,
+    String? country,
     required Customer customer,
     String? callbackUrl,
     String? returnUrl,
     String? description,
+    String? reference,
+    String? methodCode,
     Map<String, dynamic>? metadata,
     String? idempotencyKey,
   }) async {
@@ -124,22 +244,24 @@ class PaymentResource {
       body: {
         'amount': amount,
         'currency': currency,
-        'country': country,
+        if (country != null) 'country': country,
         'customer': customer.toJson(),
-        if (callbackUrl != null) 'callback_url': callbackUrl,
-        if (returnUrl != null) 'return_url': returnUrl,
+        if (callbackUrl != null) 'callbackUrl': callbackUrl,
+        if (returnUrl != null) 'returnUrl': returnUrl,
         if (description != null) 'description': description,
+        if (reference != null) 'reference': reference,
+        if (methodCode != null) 'methodCode': methodCode,
         if (metadata != null) 'metadata': metadata,
       },
-      idempotencyKey: idempotencyKey,
+      idempotencyKey: idempotencyKey ?? generateIdempotencyKey(),
     );
-    return PaymentTransaction.fromJson(data['data']);
+    return PaymentTransaction.fromJson(_dataOf(data));
   }
 
   /// Récupère le statut d'un paiement.
   Future<PaymentTransaction> getStatus(String transactionId) async {
-    final data = await _client.request('GET', '/payments/$transactionId/status');
-    return PaymentTransaction.fromJson(data['data']);
+    final data = await _client.request('GET', '/payments/${_seg(transactionId)}/status');
+    return PaymentTransaction.fromJson(_dataOf(data));
   }
 }
 
@@ -148,22 +270,17 @@ class PayoutResource {
   final MoneyPulse _client;
   PayoutResource(this._client);
 
-  /// Initializes a new payout. Une clé d'idempotence est générée
-  /// automatiquement si [idempotencyKey] n'est pas fourni.
-  ///
-  /// FIX ALIGNEMENT (vérification approfondie) : POST /payouts
-  /// (PayoutController.createPayout côté backend) lit destinationDetails,
-  /// jamais recipient -- envoyer recipient comme le fait cette méthode
-  /// était silencieusement ignoré (destinataire remplacé par des valeurs
-  /// vides/"N/A", aucune erreur renvoyée). La route qui lit bien
-  /// `recipient` est /payments/payouts/initiate.
+  /// Initializes a new payout (POST /payments/payouts/initiate, route qui lit
+  /// bien `recipient`). Une clé d'idempotence est générée automatiquement si
+  /// [idempotencyKey] n'est pas fourni.
   Future<PayoutTransaction> create({
     required double amount,
     required String currency,
-    required String country,
+    String? country,
     required Recipient recipient,
     String? methodCode,
     String? description,
+    String? reference,
     Map<String, dynamic>? metadata,
     String? idempotencyKey,
   }) async {
@@ -173,15 +290,86 @@ class PayoutResource {
       body: {
         'amount': amount,
         'currency': currency,
-        'country': country,
+        if (country != null) 'country': country,
         'recipient': recipient.toJson(),
         if (methodCode != null) 'methodCode': methodCode,
         if (description != null) 'description': description,
+        if (reference != null) 'reference': reference,
         if (metadata != null) 'metadata': metadata,
       },
-      idempotencyKey: idempotencyKey,
+      idempotencyKey: idempotencyKey ?? generateIdempotencyKey(),
     );
-    return PayoutTransaction.fromJson(data['data']);
+    return PayoutTransaction.fromJson(_dataOf(data));
+  }
+
+  /// Statut d'un virement (GET /payouts/{id}/status).
+  Future<PayoutTransaction> retrieve(String payoutId) async {
+    final data = await _client.request('GET', '/payouts/${_seg(payoutId)}/status');
+    return PayoutTransaction.fromJson(_dataOf(data));
+  }
+}
+
+/// Sessions de paiement hébergées (POST /checkout-sessions, clé secrète).
+class CheckoutSessionResource {
+  final MoneyPulse _client;
+  CheckoutSessionResource(this._client);
+
+  /// Crée une session. Le montant reste sur votre serveur : l'adresse
+  /// renvoyée ne contient que l'identifiant `cs_…`. Jamais relancée automatiquement.
+  Future<CheckoutSession> create({
+    required double amount,
+    required String currency,
+    String? country,
+    String? reference,
+    String? description,
+    String? customerEmail,
+    String? customerPhone,
+    String? merchantName,
+    String? merchantLogo,
+    String? returnUrl,
+    int? expiresInMinutes,
+  }) async {
+    final data = await _client.request('POST', '/checkout-sessions', body: {
+      'amount': amount,
+      'currency': currency,
+      if (country != null) 'country': country,
+      if (reference != null) 'reference': reference,
+      if (description != null) 'description': description,
+      if (customerEmail != null || customerPhone != null)
+        'customer': {
+          if (customerEmail != null) 'email': customerEmail,
+          if (customerPhone != null) 'phone': customerPhone,
+        },
+      if (merchantName != null) 'merchantName': merchantName,
+      if (merchantLogo != null) 'merchantLogo': merchantLogo,
+      if (returnUrl != null) 'returnUrl': returnUrl,
+      if (expiresInMinutes != null) 'expiresInMinutes': expiresInMinutes,
+    });
+    return CheckoutSession.fromJson(_dataOf(data));
+  }
+}
+
+/// Remboursements. Jamais relancés automatiquement (pas d'idempotence côté API).
+class RefundResource {
+  final MoneyPulse _client;
+  RefundResource(this._client);
+
+  Future<Map<String, dynamic>> create({required String paymentId, double? amount, String? reason}) async {
+    final data = await _client.request('POST', '/refunds', body: {
+      'paymentId': paymentId,
+      if (amount != null) 'amount': amount,
+      if (reason != null) 'reason': reason,
+    });
+    return _dataOf(data);
+  }
+
+  Future<Map<String, dynamic>> retrieve(String id) async =>
+      _dataOf(await _client.request('GET', '/refunds/${_seg(id)}'));
+
+  Future<List<dynamic>> list() async {
+    final data = await _client.request('GET', '/refunds');
+    final d = data['data'];
+    return d is List ? d : const [];
   }
 }
 
@@ -191,21 +379,21 @@ class PayoutResource {
 class BillingResource {
   final MoneyPulse _client;
   BillingResource(this._client) {
-    plans = _BillingPlansResource(_client);
-    customers = _BillingCustomersResource(_client);
-    subscriptions = _BillingSubscriptionsResource(_client);
-    usage = _BillingUsageResource(_client);
+    plans = BillingPlansResource(_client);
+    customers = BillingCustomersResource(_client);
+    subscriptions = BillingSubscriptionsResource(_client);
+    usage = BillingUsageResource(_client);
   }
 
-  late final _BillingPlansResource plans;
-  late final _BillingCustomersResource customers;
-  late final _BillingSubscriptionsResource subscriptions;
-  late final _BillingUsageResource usage;
+  late final BillingPlansResource plans;
+  late final BillingCustomersResource customers;
+  late final BillingSubscriptionsResource subscriptions;
+  late final BillingUsageResource usage;
 }
 
-class _BillingPlansResource {
+class BillingPlansResource {
   final MoneyPulse _client;
-  _BillingPlansResource(this._client);
+  BillingPlansResource(this._client);
 
   Future<Map<String, dynamic>> create({
     required String code,
@@ -238,13 +426,13 @@ class _BillingPlansResource {
   }
 
   Future<void> deactivate(String id) async {
-    await _client.request('DELETE', '/billing/plans/$id');
+    await _client.request('DELETE', '/billing/plans/${_seg(id)}');
   }
 }
 
-class _BillingCustomersResource {
+class BillingCustomersResource {
   final MoneyPulse _client;
-  _BillingCustomersResource(this._client);
+  BillingCustomersResource(this._client);
 
   Future<Map<String, dynamic>> upsert({
     required String externalCustomerId,
@@ -264,9 +452,9 @@ class _BillingCustomersResource {
   }
 }
 
-class _BillingSubscriptionsResource {
+class BillingSubscriptionsResource {
   final MoneyPulse _client;
-  _BillingSubscriptionsResource(this._client);
+  BillingSubscriptionsResource(this._client);
 
   /// Retourne { subscription, invoice, checkoutUrl } -- checkoutUrl est le
   /// lien de paiement hébergé à présenter à l'utilisateur final (aucun
@@ -287,7 +475,7 @@ class _BillingSubscriptionsResource {
     bool atPeriodEnd = true,
     String? reason,
   }) async {
-    final data = await _client.request('POST', '/billing/subscriptions/$id/cancel', body: {
+    final data = await _client.request('POST', '/billing/subscriptions/${_seg(id)}/cancel', body: {
       'atPeriodEnd': atPeriodEnd,
       if (reason != null) 'reason': reason,
     });
@@ -295,9 +483,9 @@ class _BillingSubscriptionsResource {
   }
 }
 
-class _BillingUsageResource {
+class BillingUsageResource {
   final MoneyPulse _client;
-  _BillingUsageResource(this._client);
+  BillingUsageResource(this._client);
 
   /// Enregistre un relevé d'usage (ex. commission sur une vente), agrégé à
   /// la prochaine facture de l'abonnement concerné.
