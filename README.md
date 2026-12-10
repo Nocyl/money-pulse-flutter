@@ -1,249 +1,148 @@
-# Money-Pulse Flutter SDK
+# Money-Pulse — SDK Dart et Flutter
 
-SDK officiel Flutter / Dart pour [Money-Pulse](https://money-pulse.org). Compatible iOS, Android, Web.
+SDK officiel pour [Money-Pulse](https://money-pulse.org) : paiements Mobile Money et cartes, virements, sessions de paiement hébergées. Paquet Dart pur : fonctionne dans une application Flutter (iOS, Android, Web) et sur un serveur Dart.
+
+## Deux usages, deux clés
+
+| Où | Quoi | Clé |
+|---|---|---|
+| **Votre serveur** (Dart, Node, PHP, Python…) | Créer paiements, sessions, virements, remboursements | **Secrète** `mp_live_sk_…` (`mp_test_sk_…` en test) |
+| **L'application Flutter** | Ouvrir la page de paiement d'une session créée par le serveur | **Aucune** |
+
+> ⚠️ Ne compilez **jamais** la clé secrète dans une application (`--dart-define`, fichier `.env`, code) : n'importe qui peut l'extraire de l'APK ou de l'IPA et vider votre compte. `MoneyPulse(apiKey: …)` est réservé au serveur.
 
 ## Installation
 
-```yaml
-dependencies:
-  moneypulse: ^1.0.0
-  flutter_inappwebview: ^6.0.0   # pour ouvrir le checkout hosted
-  uni_links: ^0.5.1              # pour capturer le callback deep link
-```
-
 ```bash
-flutter pub get
+dart pub add moneypulse      # ou : flutter pub add moneypulse
 ```
 
-## Quick Start
+## 1. Sur votre serveur : créer une session de paiement
+
+```dart
+import 'dart:io';
+import 'package:moneypulse/moneypulse.dart';
+
+final mp = MoneyPulse(apiKey: Platform.environment['MONEYPULSE_SECRET_KEY']!);
+
+final session = await mp.checkoutSessions.create(
+  amount: 25000,
+  currency: 'XOF',
+  reference: 'CMD-12345',
+  returnUrl: 'https://votre-site.com/merci', // domaine déclaré dans votre application Money-Pulse
+);
+// Renvoyez session.id (cs_…) à l'application. Le montant ne quitte jamais votre serveur.
+```
+
+Les SDK serveur Node, PHP et Python ont la même méthode (`checkoutSessions.create` / `checkout_sessions.create`).
+
+## 2. Dans l'application : ouvrir la page de paiement
 
 ```dart
 import 'package:moneypulse/moneypulse.dart';
+import 'package:url_launcher/url_launcher.dart';
 
-final client = MoneyPulseClient(
-  apiKey: 'mp_live_votre_cle_api',
-  environment: MoneyPulseEnvironment.live,
-);
-
-final payment = await client.payments.create(
-  amount: 10000,
-  currency: 'XOF',
-  country: 'CI',
-  customer: Customer(email: 'client@email.com', phone: '+22507000000'),
-  callbackUrl: 'https://votre-backend.com/webhook',
-  returnUrl:   'moneypulse://callback',
-);
-
-print('Checkout URL: ${payment.checkoutUrl}');
+// sessionId reçu de VOTRE serveur (jamais de clé dans l'application)
+final uri = MoneyPulseCheckout.sessionUri(sessionId);
+await launchUrl(uri, mode: LaunchMode.externalApplication); // ou une WebView
 ```
 
-## Payouts
+Au retour, demandez à **votre serveur** si la commande est payée. La seule preuve de paiement est le webhook signé reçu par le serveur, jamais un paramètre d'adresse ou un retour d'écran, qu'un utilisateur peut modifier.
+
+## 3. Sur votre serveur : webhook signé
 
 ```dart
-final payout = await client.payouts.create(
+import 'dart:io';
+import 'package:moneypulse/moneypulse.dart';
+
+Future<void> handleWebhook(HttpRequest req) async {
+  final body = await req.fold<List<int>>(<int>[], (a, b) => a..addAll(b)); // corps BRUT
+  try {
+    final event = MoneyPulseWebhooks.constructEvent(
+      body, req.headers.value('x-moneypulse-signature'), Platform.environment['MP_WEBHOOK_SECRET']!);
+    // Ignorez une livraison déjà traitée : req.headers.value('x-moneypulse-delivery-id')
+    if (event['event'] == 'payment.succeeded') {
+      // vérifiez montant + devise par rapport à la commande, puis livrez
+    }
+    req.response.statusCode = 200;
+  } on MoneyPulseException {
+    req.response.statusCode = 401;
+  }
+  await req.response.close();
+}
+```
+
+## Autres opérations (serveur)
+
+```dart
+// Paiement direct
+final payment = await mp.payments.create(
+  amount: 10000,
+  currency: 'XOF',
+  customer: Customer(phone: '+2250700000000'),
+  methodCode: 'orange_ci',
+  callbackUrl: 'https://votre-serveur.com/webhook',
+);
+final status = await mp.payments.getStatus(payment.id);
+
+// Virement
+final payout = await mp.payouts.create(
   amount: 50000,
   currency: 'XOF',
   country: 'CI',
-  recipient: PayoutRecipient(
-    type: 'mobile_money',
-    phone: '+22507000000',
-    name: 'Jean Kouassi',
-  ),
+  recipient: Recipient(phone: '+2250700000000', firstName: 'Jean', lastName: 'Kouassi'),
+  methodCode: 'orange_ci',
 );
+await mp.payouts.retrieve(payout.id);
+
+// Remboursement (jamais relancé automatiquement)
+await mp.refunds.create(paymentId: payment.id, amount: 5000, reason: 'Article retourné');
 ```
 
-## Mode Simulation
+Paiements et virements reçoivent automatiquement une clé `Idempotency-Key`, réutilisée si le SDK refait la requête après une coupure : pas de double débit.
 
-Testez sans débiter de fonds réels.
+## Tests sans argent réel
 
-```dart
-final test = await client.payments.create(
-  amount: 5000,
-  currency: 'XOF',
-  country: 'CI',
-  customer: Customer(phone: '+22507000000'),
-  simulate: true, // ← active la simulation
-);
-```
+Utilisez vos clés de test (`mp_test_sk_…`). Il n'existe pas de paramètre `simulate` dans ce SDK.
 
-| Dernier chiffre | Résultat |
-|---|---|
-| `00`–`49` | ✅ completed |
-| `50`–`89` | ⏳ pending → success |
-| `90`–`99` | ❌ failed |
-
-## Exemple complet — Checkout dans une WebView avec deep link callback
-
-### 1. Configurer le deep link
-
-**Android** (`android/app/src/main/AndroidManifest.xml`)
-
-```xml
-<activity android:name=".MainActivity" android:launchMode="singleTask">
-    <intent-filter android:autoVerify="true">
-        <action android:name="android.intent.action.VIEW" />
-        <category android:name="android.intent.category.DEFAULT" />
-        <category android:name="android.intent.category.BROWSABLE" />
-        <data android:scheme="moneypulse" android:host="callback" />
-    </intent-filter>
-</activity>
-```
-
-**iOS** (`ios/Runner/Info.plist`)
-
-```xml
-<key>CFBundleURLTypes</key>
-<array>
-  <dict>
-    <key>CFBundleURLSchemes</key>
-    <array><string>moneypulse</string></array>
-  </dict>
-</array>
-```
-
-### 2. Écran de paiement
-
-```dart
-import 'package:flutter/material.dart';
-import 'package:flutter_inappwebview/flutter_inappwebview.dart';
-import 'package:moneypulse/moneypulse.dart';
-import 'package:uni_links/uni_links.dart';
-
-class CheckoutScreen extends StatefulWidget {
-  final double amount;
-  final String currency;
-  final String orderId;
-  const CheckoutScreen({
-    super.key,
-    required this.amount,
-    required this.currency,
-    required this.orderId,
-  });
-
-  @override
-  State<CheckoutScreen> createState() => _CheckoutScreenState();
-}
-
-class _CheckoutScreenState extends State<CheckoutScreen> {
-  String? checkoutUrl;
-  StreamSubscription? _linkSub;
-
-  @override
-  void initState() {
-    super.initState();
-    _initCheckout();
-    _listenDeepLinks();
-  }
-
-  Future<void> _initCheckout() async {
-    final client = MoneyPulseClient(apiKey: const String.fromEnvironment('MP_API_KEY'));
-    final payment = await client.payments.create(
-      amount: widget.amount,
-      currency: widget.currency,
-      country: 'CI',
-      customer: Customer(email: 'client@email.com'),
-      returnUrl: 'moneypulse://callback?order=${widget.orderId}',
-      callbackUrl: 'https://votre-backend.com/webhook',
-      metadata: {'order_id': widget.orderId},
-    );
-    setState(() => checkoutUrl = payment.checkoutUrl);
-  }
-
-  void _listenDeepLinks() {
-    _linkSub = uriLinkStream.listen((Uri? uri) {
-      if (uri?.scheme == 'moneypulse' && uri?.host == 'callback') {
-        final status = uri!.queryParameters['status'] ?? 'unknown';
-        Navigator.of(context).pop({'status': status, 'order': uri.queryParameters['order']});
-      }
-    });
-  }
-
-  @override
-  void dispose() {
-    _linkSub?.cancel();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (checkoutUrl == null) {
-      return const Scaffold(body: Center(child: CircularProgressIndicator()));
-    }
-    return Scaffold(
-      appBar: AppBar(title: const Text('Paiement')),
-      body: InAppWebView(
-        initialUrlRequest: URLRequest(url: WebUri(checkoutUrl!)),
-        shouldOverrideUrlLoading: (controller, action) async {
-          final uri = action.request.url;
-          if (uri?.scheme == 'moneypulse') {
-            final status = uri!.queryParameters['status'] ?? 'unknown';
-            Navigator.of(context).pop({'status': status});
-            return NavigationActionPolicy.CANCEL;
-          }
-          return NavigationActionPolicy.ALLOW;
-        },
-      ),
-    );
-  }
-}
-```
-
-### 3. Lancer le paiement et récupérer le résultat
-
-```dart
-final result = await Navigator.push<Map>(
-  context,
-  MaterialPageRoute(builder: (_) => CheckoutScreen(
-    amount: 25000, currency: 'XOF', orderId: 'CMD-12345',
-  )),
-);
-
-if (result?['status'] == 'success') {
-  showDialog(context: context, builder: (_) => const SuccessDialog());
-} else if (result?['status'] == 'failed') {
-  showDialog(context: context, builder: (_) => const FailedDialog());
-}
-```
-
-## Webhooks (côté backend)
-
-Le callback `returnUrl` est utile pour l'UX, mais la **source de vérité** reste le webhook
-serveur-à-serveur. Configurez `callbackUrl` vers votre backend (Node, Laravel, Django…) et
-**vérifiez la signature** avant de marquer la commande comme payée :
-
-```dart
-// Côté Flutter, vous n'avez pas besoin de vérifier la signature.
-// Voir les SDK PHP / Python / JS pour le code backend.
-```
-
-Ne jamais marquer une commande comme payée uniquement sur la base du `returnUrl` —
-le client peut intercepter ou modifier l'URL.
-
-## Erreurs courantes
+## Erreurs
 
 ```dart
 try {
-  final payment = await client.payments.create(...);
+  await mp.payments.create(...);
 } on MoneyPulseException catch (e) {
   print(e.message);    // description lisible
-  print(e.code);       // ex: 'invalid_amount'
-  print(e.httpStatus); // 400, 401, 422...
+  print(e.code);       // ex. 'EMAIL_NOT_VERIFIED', 'network_error'
+  print(e.statusCode); // 400, 401, 403…
 }
 ```
 
-| Code | Cause | Action |
-|---|---|---|
-| `invalid_api_key` | Clé absente / révoquée | Régénérer dans le dashboard |
-| `network_error` | Pas d'internet ou timeout | Retry avec backoff |
-| `webview_blocked` | URL bloquée par le système | Whitelister `*.money-pulse.org` |
-| `deep_link_missing` | Schema custom non déclaré | Vérifier Info.plist / AndroidManifest |
+| Code | Cause |
+|---|---|
+| `secret_key_required` | Clé publique donnée au client serveur |
+| `EMAIL_NOT_VERIFIED` | E-mail du compte propriétaire de la clé non vérifié |
+| `network_error` | Pas de réponse (réseau, délai) |
+| `invalid_response` | Réponse illisible (ex. page d'erreur d'un proxy) |
+| `invalid_signature` | Webhook mal signé (vérifier le secret) |
+
+## Apparence
+
+Le SDK ne transporte aucune couleur : la page de paiement applique la charte Money-Pulse (bleu et noir) ou la couleur de votre marque, réglée dans le tableau de bord.
+
+## Développement
+
+```bash
+dart pub get
+dart analyze
+dart test     # aucun appel réseau
+```
 
 ## Liens
 
-- Docs complètes : <https://money-pulse.org/documentation>
+- Documentation : <https://money-pulse.org/documentation>
 - pub.dev : <https://pub.dev/packages/moneypulse>
 - Support : <support@money-pulse.org>
 
-## License
+## Licence
 
 MIT © NOCYL-PULSE
